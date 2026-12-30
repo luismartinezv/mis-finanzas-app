@@ -1,0 +1,22 @@
+# Una llamada diaria para que Supabase no pause el proyecto gratuito.
+# Si falla, GitHub avisa por correo.
+name: latido
+on:
+  schedule: [{cron: '17 6 * * *'}]
+  workflow_dispatch:
+permissions:
+  actions: write
+  contents: read
+jobs:
+  latido:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Escribir en la base de datos
+        run: |
+          url=$(sed -n "s/.*url:'\([^']*\)'.*/\1/p" config.js); key=$(sed -n "s/.*key:'\([^']*\)'.*/\1/p" config.js)
+          curl -fsS --retry 5 --retry-all-errors --retry-delay 20 -X POST "$url/rest/v1/rpc/latido" -H "apikey: $key" -H 'Content-Type: application/json' -d '{}'
+      # GitHub apaga las tareas programadas tras 60 días sin cambios en el repositorio
+      - name: Mantener activa esta tarea
+        env: {GH_TOKEN: '${{ github.token }}'}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/latido.yml/enable"

@@ -1,0 +1,1 @@
+window.NUBE={url:'https://PENDIENTE.supabase.co',key:'PENDIENTE'};
