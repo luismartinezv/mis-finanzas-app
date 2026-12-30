@@ -23,7 +23,11 @@ create table public.pagos (
   importe text not null,
   tarjeta text not null default '',
   recibido timestamptz not null default now(),
-  estado text not null default 'pendiente' check (estado in ('pendiente','hecho','descartado'))
+  estado text not null default 'pendiente' check (estado in ('pendiente','hecho','descartado')),
+  tipo text not null default 'gasto' check (tipo in ('gasto','ingreso')),
+  origen text not null default 'wallet' check (origen in ('wallet','aviso','propio')),
+  texto text not null default '',
+  par boolean not null default false
 );
 create index pagos_idx on public.pagos (user_id, estado, recibido);
 
@@ -95,18 +99,72 @@ begin
   on conflict (user_id) do update set huella = excluded.huella, creado = now();
 end $$;
 
--- la llama el atajo del iPhone, sin sesión: el código dice de quién es el pago
+create function privado.centimos(t text) returns bigint language plpgsql immutable set search_path = '' as $$
+declare s text := btrim(regexp_replace(left(coalesce(t, ''), 40), '[^0-9.,]', '', 'g'), '.,'); m text[];
+begin
+  if s !~ '[0-9]' then return null; end if;
+  m := regexp_match(s, '^(.*)[.,]([0-9]{1,2})$');
+  if m is null then return least(regexp_replace(s, '[.,]', '', 'g')::numeric * 100, 1e12)::bigint; end if;
+  return least(coalesce(nullif(regexp_replace(m[1], '[.,]', '', 'g'), ''), '0')::numeric * 100 + rpad(m[2], 2, '0')::int, 1e12)::bigint;
+end $$;
+create function privado.llano(t text) returns text language sql immutable set search_path = '' as $$
+  select translate(lower(translate(coalesce(t, ''), chr(160) || chr(8239), '  ')), 'áéíóúüñ', 'aeiouun');
+$$;
+
+-- la llama el atajo del iPhone, sin sesión: el código dice de quién es el pago.
+-- Con Wallet llegan comercio, importe y tarjeta. Con una notificación del banco llegan su título y su texto.
 create function public.pago_nuevo(codigo text, comercio text, importe text, tarjeta text default '') returns boolean
 language plpgsql security definer set search_path = '' as $$
-declare u uuid;
+declare
+  u uuid; cfg jsonb; otro public.pagos; propio boolean := false;
+  com text := btrim(left(coalesce(pago_nuevo.comercio, ''), 200));
+  imp text := btrim(left(translate(coalesce(pago_nuevo.importe, ''), chr(160) || chr(8239), '  '), 500));
+  tar text := left(coalesce(pago_nuevo.tarjeta, ''), 80);
+  que text := 'gasto'; ori text := 'wallet'; crudo text := ''; todo text; ll text; cent bigint;
 begin
   select c.user_id into u from privado.codigos c where c.huella = encode(sha256(convert_to(coalesce(pago_nuevo.codigo, ''), 'UTF8')), 'hex');
   if u is null then raise exception 'codigo no valido' using errcode = '42501'; end if;
+  perform pg_advisory_xact_lock(hashtext('pagos' || u::text));
   if (select count(*) from public.pagos p where p.user_id = u and p.recibido > now() - interval '1 day') >= 200 then
     raise exception 'demasiados pagos' using errcode = '54000';
   end if;
-  insert into public.pagos (user_id, comercio, importe, tarjeta)
-  values (u, left(coalesce(pago_nuevo.comercio, ''), 120), left(coalesce(pago_nuevo.importe, ''), 40), left(coalesce(pago_nuevo.tarjeta, ''), 80));
+  select d.data into cfg from public.docs d where d.user_id = u and d.col = 'config' and d.id = 'general' and not d.borrado;
+
+  if imp ~ '[[:alpha:]]{4,}' then
+    ori := 'aviso'; todo := translate(com, chr(160) || chr(8239), '  ') || E'\n' || imp; ll := privado.llano(todo);
+    tar := case when ll ~ 'imagin|nuevo (gasto|ingreso|movimiento) en tu cuenta' then 'imagin' else 'Revolut' end;
+    if ll ~ 'has (gastado|pagado|enviado|transferido)|nuevo gasto|(te ha|hemos|se ha) cobrado' then que := 'gasto';
+    elsif ll ~ 'has recibido|te ha (enviado|devuelto)|reembols|devolucion|nuevo ingreso' then que := 'ingreso';
+    elsif ll ~ 'codigo|autoriz|confirma|verifica|aprueba|rechaza|denega|fallid|insuficiente|no se ha podido|no hemos podido|invita|gana |consigue|oferta|descuento|promo|sorteo'
+      then return false;
+    else crudo := left(todo, 300); end if;
+    imp := coalesce(substring(todo from '((?:[0-9]{1,3}(?:\.[0-9]{3})+|[0-9]+)(?:,[0-9]{1,2})? ?€)'),
+      case when crudo = '' then substring(todo from '(?:gastado|pagado|enviado|recibido|cobrado) ([^0-9\s]{0,3} ?[0-9][0-9.,]* ?[^0-9\s]{0,3})') end, '');
+    if imp = '' and (crudo <> '' or tar <> 'imagin') then return false; end if;
+    if que = 'ingreso' then
+      com := coalesce(substring(todo from '\n(.{2,80}?) te ha (?:enviado|devuelto)'), com);
+      propio := exists (select 1 from jsonb_array_elements_text(coalesce(cfg -> 'propios', '[]')) x where length(x) > 5 and position(privado.llano(x) in ll) > 0);
+    end if;
+    if imp = '' then com := case que when 'ingreso' then 'Ingreso en imagin' else 'Gasto en imagin' end; end if;
+  end if;
+  imp := left(imp, 40); cent := privado.centimos(imp);
+
+  -- la misma compra puede llegar por Wallet y por el banco: vale el primero que traiga el importe
+  select p.* into otro from public.pagos p
+  where p.user_id = u and not p.par and p.recibido > now() - interval '3 minutes' and (
+    (cent is not null and p.origen <> ori and p.tipo = que and privado.centimos(p.importe) = cent)
+    or (ori = 'aviso' and tar = 'imagin' and cent is null and que = 'gasto'
+        and (p.origen = 'propio' or (p.origen = 'wallet' and lower(cfg -> 'tarjetas' ->> p.tarjeta) = 'imagin')))
+    or (p.origen = 'aviso' and p.tarjeta = 'imagin' and p.importe = '' and p.tipo = 'gasto' and p.estado = 'pendiente'
+        and (propio or (ori = 'wallet' and lower(cfg -> 'tarjetas' ->> tar) = 'imagin'))))
+  order by p.recibido desc limit 1;
+  if otro.id is not null then
+    if otro.importe = '' then update public.pagos p set par = true, estado = 'descartado' where p.id = otro.id;
+    else update public.pagos p set par = true where p.id = otro.id; return true; end if;
+  end if;
+  insert into public.pagos (user_id, comercio, importe, tarjeta, tipo, origen, texto, par, estado)
+  values (u, left(com, 120), imp, tar, que, case when propio then 'propio' else ori end, crudo, otro.id is not null,
+    case when propio then 'descartado' else 'pendiente' end);
   return true;
 end $$;
 

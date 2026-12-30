@@ -37,7 +37,7 @@ const sube=()=>subiendo||(subiendo=(async()=>{await null;try{while(cola.length){
  return true}catch{reintenta();return false}finally{subiendo=null}})());
 const baja=()=>{if(bajando){otra=true;return bajando}return bajando=(async()=>{try{do{otra=false;let toca=!vivo;for(;;){const{data,error}=await cli.from('docs').select('col,id,data,borrado,seq').gt('seq',seq).order('seq').limit(1000);if(error)throw error;
  for(const d of data){const c=base[d.col]=base[d.col]||{};if(d.borrado)delete c[d.id];else c[d.id]=d.data;seq=d.seq;toca=true}if(data.length<1000)break}
- const p=await cli.from('pagos').select('id,comercio,importe,tarjeta,recibido').eq('estado','pendiente').order('recibido');if(p.error)throw p.error;
+ const p=await cli.from('pagos').select('id,comercio,importe,tarjeta,recibido,tipo,origen,texto').eq('estado','pendiente').order('recibido');if(p.error)throw p.error;
  if(JSON.stringify(p.data)!==JSON.stringify(pagos)){pagos=p.data;toca=true}
  if(toca){vivo=true;guardaCache();emite()}}while(otra);bien();return true}catch{reintenta();return false}finally{bajando=null}})()};
 async function sincroniza(){if(!uid)return;if(await sube()&&await baja()&&!cola.length)bien();estado()}
